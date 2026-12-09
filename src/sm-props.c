@@ -195,6 +195,26 @@ static void cat_ms(struct dstr *d, int64_t ns)
 		dstr_catf(d, "%.1f s", (double)ms / 1000.0);
 }
 
+/* The nearest common frame rate within 2 %. FLV only estimates the rate from
+ * the first timestamps, so a 30 fps RTMP feed can declare 30.30. */
+static double snap_fps(double fps)
+{
+	static const double common[] = {23.976, 24.0,  25.0,   29.97, 30.0,
+					 48.0,   50.0,  59.94,  60.0,  90.0,
+					 100.0,  119.88, 120.0, 144.0, 240.0};
+	double best = fps;
+	double best_err = 0.02;
+
+	for (size_t i = 0; i < sizeof(common) / sizeof(common[0]); i++) {
+		double err = fabs(fps - common[i]) / common[i];
+		if (err < best_err) {
+			best_err = err;
+			best = common[i];
+		}
+	}
+	return best;
+}
+
 static const char *codec_label(const char *name)
 {
 	if (!name || !*name)
@@ -416,8 +436,8 @@ static void build_status(struct smooth_media_source *s, struct dstr *d)
 			dstr_catf(d, " %d&times;%d", st->width, st->height);
 		/* the declared rate: the measured one wobbles with network
 		 * bursts (30 fps arriving at 30.6 fps reads as "31 fps") */
-		double fps = st->fps_stream > 0.5 ? st->fps_stream
-						  : st->fps_in;
+		double fps = snap_fps(st->fps_stream > 0.5 ? st->fps_stream
+							   : st->fps_in);
 		if (fps > 0.5) {
 			if (fabs(fps - round(fps)) < 0.01)
 				dstr_catf(d, " &middot; %.0f fps", fps);
