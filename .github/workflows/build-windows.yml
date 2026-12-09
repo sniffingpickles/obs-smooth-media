@@ -47,7 +47,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps
-          key: windows-compat-obs32-ffmpeg61-62-v1
+          key: windows-compat-obs32-33-ffmpeg61-62-v2
 
       - name: Download OBS compatibility SDKs
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -71,6 +71,10 @@ jobs:
             @{
               Version = "32.2.2"
               Hash = "4d6e40e3ab155f56b30de517380566a206d74b63cdf5ad49aa596924768f97e1"
+            },
+            @{
+              Version = "33.0.3"
+              Hash = "18a68c325adbda6f6082d5281021a8d1e35a6432842800618e8690b71925c107"
             }
           )
           foreach ($runtime in $runtimes) {
@@ -190,22 +194,32 @@ jobs:
             }
 
             $pluginDll = Get-ChildItem $buildDir -Recurse `
-              -Filter "${{ env.PLUGIN_NAME }}.dll" | Select-Object -First 1
+              -Filter "${{ env.PLUGIN_NAME }}-ffmpeg$abi.dll" |
+              Select-Object -First 1
             if (-not $pluginDll) {
               throw "FFmpeg $abi plugin DLL was not produced"
             }
-            $output = "artifact/variants/ffmpeg$abi"
-            New-Item -ItemType Directory -Path $output -Force | Out-Null
-            Copy-Item $pluginDll.FullName $output
+            New-Item -ItemType Directory -Path artifact/variants -Force | Out-Null
+            Copy-Item $pluginDll.FullName artifact/variants
+
+            # The loader comes from the build against the oldest supported
+            # OBS headers, so every supported OBS accepts it.
+            if ($abi -eq "61") {
+              $loader = Get-ChildItem $buildDir -Recurse `
+                -Filter "${{ env.PLUGIN_NAME }}.dll" | Select-Object -First 1
+              if (-not $loader) {
+                throw "The loader DLL was not produced"
+              }
+              New-Item -ItemType Directory -Path artifact/loader -Force | Out-Null
+              Copy-Item $loader.FullName artifact/loader
+            }
           }
 
-          New-Item -ItemType Directory `
-            -Path "artifact/data/obs-plugins/${{ env.PLUGIN_NAME }}" `
-            -Force | Out-Null
-          if (Test-Path data) {
-            Copy-Item -Recurse data/* `
-              "artifact/data/obs-plugins/${{ env.PLUGIN_NAME }}/"
-          }
+          ./scripts/stage-windows-plugin.ps1 `
+            -Loader "artifact/loader/${{ env.PLUGIN_NAME }}.dll" `
+            -Builds @(Get-ChildItem artifact/variants -Filter *.dll |
+              ForEach-Object FullName) `
+            -Destination (Join-Path (Get-Location) "artifact/plugin/${{ env.PLUGIN_NAME }}")
 
       - name: Verify variant dependencies
         shell: pwsh
@@ -221,7 +235,7 @@ jobs:
             }
           )
           foreach ($variant in $variants) {
-            $dll = "artifact/variants/ffmpeg$($variant.Abi)/${{ env.PLUGIN_NAME }}.dll"
+            $dll = "artifact/variants/${{ env.PLUGIN_NAME }}-ffmpeg$($variant.Abi).dll"
             $imports = (& dumpbin.exe /nologo /dependents $dll) -join "`n"
             if ($LASTEXITCODE -ne 0) {
               throw "dumpbin failed for FFmpeg $($variant.Abi)"
@@ -231,6 +245,13 @@ jobs:
                 throw "FFmpeg $($variant.Abi) build does not import $required"
               }
             }
+          }
+
+          # the loader must load on any OBS, so it links no FFmpeg at all
+          $imports = (& dumpbin.exe /nologo /dependents `
+            "artifact/loader/${{ env.PLUGIN_NAME }}.dll") -join "`n"
+          if ($imports -match '(av(format|codec|util)|swresample)-\d+\.dll') {
+            throw "The loader imports FFmpeg: $($Matches[0])"
           }
 
       - name: Build installer
@@ -273,93 +294,136 @@ jobs:
         run: |
           $setup = (Resolve-Path `
             "installer-output/${{ env.PLUGIN_NAME }}-windows-x64-setup.exe").Path
+          $name = "${{ env.PLUGIN_NAME }}"
+
+          function Invoke-Setup([string]$File, [string[]]$Arguments, [string]$What) {
+            $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
+            if (-not $p.WaitForExit(90000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw "$What timed out"
+            }
+            if ($p.ExitCode -ne 0) {
+              throw "$What failed with exit code $($p.ExitCode)"
+            }
+          }
+
+          function Install-Plugin([string]$ObsDir, [string]$Tag) {
+            $log = Join-Path $env:RUNNER_TEMP "obs-smooth-media-$Tag-install.log"
+            Invoke-Setup $setup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+              "/DIR=`"$ObsDir`"", "/LOG=`"$log`"") "Installer ($Tag)"
+          }
+
+          function Uninstall-Plugin([string]$ObsDir, [string]$Tag) {
+            $uninstaller = Get-ChildItem -LiteralPath $ObsDir -Filter "unins*.exe" |
+              Select-Object -First 1
+            if (-not $uninstaller) {
+              throw "Installer did not create an uninstaller ($Tag)"
+            }
+            $log = Join-Path $env:RUNNER_TEMP "obs-smooth-media-$Tag-uninstall.log"
+            Invoke-Setup $uninstaller.FullName @("/VERYSILENT", "/SUPPRESSMSGBOXES",
+              "/NORESTART", "/LOG=`"$log`"") "Uninstaller ($Tag)"
+            if (-not (Test-Path -LiteralPath (Join-Path $ObsDir "bin/64bit/obs64.exe"))) {
+              throw "Uninstaller damaged OBS ($Tag)"
+            }
+          }
+
+          function Assert-Files([string]$Root, [string[]]$Files, [string]$Tag) {
+            foreach ($file in $Files) {
+              if (-not (Test-Path -LiteralPath (Join-Path $Root $file))) {
+                throw "Missing $file under $Root ($Tag)"
+              }
+            }
+          }
+
+          function Test-Load([string]$ObsDir, [string]$Dll, [string]$Tag) {
+            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
+              -File scripts/test-windows-plugin-load.ps1 `
+              -ObsDirectory $ObsDir -PluginPath $Dll
+            if ($LASTEXITCODE -ne 0) {
+              throw "Windows could not load $Dll ($Tag)"
+            }
+          }
+
+          # Portable OBS: the plugin goes into the OBS folder, in the OBS 33
+          # layout and the older one.
           $targets = @(
             @{ Version = "32.0.4"; Abi = "61" },
             @{ Version = "32.1.2"; Abi = "61" },
-            @{ Version = "32.2.2"; Abi = "62" }
+            @{ Version = "32.2.2"; Abi = "62" },
+            @{ Version = "33.0.3"; Abi = "62" }
           )
-
           foreach ($target in $targets) {
             $version = $target.Version
             $abi = $target.Abi
+            $tag = "portable-$version"
             $obsDir = (Resolve-Path "deps/runtimes/$version").Path
-            $installLog = Join-Path $env:RUNNER_TEMP `
-              "obs-smooth-media-$version-install.log"
-            $arguments = @(
-              "/VERYSILENT",
-              "/SUPPRESSMSGBOXES",
-              "/NORESTART",
-              "/DIR=`"$obsDir`"",
-              "/LOG=`"$installLog`""
-            )
-            $install = Start-Process -FilePath $setup -ArgumentList $arguments `
-              -PassThru
-            if (-not $install.WaitForExit(60000)) {
-              Stop-Process -Id $install.Id -Force -ErrorAction SilentlyContinue
-              throw "Installer timed out on OBS $version"
-            }
-            if ($install.ExitCode -ne 0) {
-              throw "Installer failed on OBS $version with exit code $($install.ExitCode)"
-            }
+            $marker = Join-Path $obsDir "portable_mode.txt"
+            Set-Content -LiteralPath $marker -Value ""
 
-            $builtDll = "artifact/variants/ffmpeg$abi/${{ env.PLUGIN_NAME }}.dll"
-            $installedDll = Join-Path $obsDir `
-              "obs-plugins/64bit/${{ env.PLUGIN_NAME }}.dll"
-            if (-not (Test-Path -LiteralPath $installedDll)) {
-              throw "Installer did not place the plugin DLL on OBS $version"
-            }
-            if ((Get-FileHash $builtDll).Hash -ne
-                (Get-FileHash $installedDll).Hash) {
-              throw "Installer chose the wrong DLL for OBS $version"
-            }
+            Install-Plugin $obsDir $tag
+            $build = "$name-ffmpeg$abi.dll"
+            Assert-Files $obsDir @(
+              "plugins/$name/$name.dll",
+              "plugins/$name/data/bin/$build",
+              "plugins/$name/data/manifest.json",
+              "plugins/$name/data/locale/en-US.ini",
+              "plugins/$name/data/icons/logo.svg",
+              "plugins/$name/data/update.ps1",
+              "obs-plugins/64bit/$name.dll",
+              "data/obs-plugins/$name/bin/$build",
+              "data/obs-plugins/$name/locale/en-US.ini"
+            ) $tag
+            Test-Load $obsDir (Join-Path $obsDir "plugins/$name/$name.dll") $tag
+            Test-Load $obsDir (Join-Path $obsDir "plugins/$name/data/bin/$build") $tag
 
-            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
-              -File scripts/test-windows-plugin-load.ps1 `
-              -ObsDirectory $obsDir -PluginPath $installedDll
-            if ($LASTEXITCODE -ne 0) {
-              throw "Windows could not load the plugin on OBS $version"
-            }
-
-            $updater = Join-Path $obsDir `
-              "data/obs-plugins/${{ env.PLUGIN_NAME }}/update.ps1"
-            if (-not (Test-Path -LiteralPath $updater)) {
-              throw "Installer did not place the updater on OBS $version"
-            }
-            if ($version -eq "32.2.2") {
-              & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
-                -File $updater -CheckOnly
-              if ($LASTEXITCODE -ne 0) {
-                throw "Updater smoke test failed with exit code $LASTEXITCODE"
+            Uninstall-Plugin $obsDir $tag
+            foreach ($left in @("plugins/$name/$name.dll", "obs-plugins/64bit/$name.dll",
+                                "data/obs-plugins/$name/bin/$build")) {
+              if (Test-Path -LiteralPath (Join-Path $obsDir $left)) {
+                throw "Uninstaller left $left behind ($tag)"
               }
             }
+            Remove-Item -LiteralPath $marker
+          }
 
-            $uninstaller = Get-ChildItem -LiteralPath $obsDir `
-              -Filter "unins*.exe" | Select-Object -First 1
-            if (-not $uninstaller) {
-              throw "Installer did not create an uninstaller on OBS $version"
-            }
-            $uninstallLog = Join-Path $env:RUNNER_TEMP `
-              "obs-smooth-media-$version-uninstall.log"
-            $uninstall = Start-Process -FilePath $uninstaller.FullName `
-              -ArgumentList @(
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/NORESTART",
-                "/LOG=`"$uninstallLog`""
-              ) -PassThru
-            if (-not $uninstall.WaitForExit(60000)) {
-              Stop-Process -Id $uninstall.Id -Force -ErrorAction SilentlyContinue
-              throw "Uninstaller timed out on OBS $version"
-            }
-            if ($uninstall.ExitCode -ne 0) {
-              throw "Uninstaller failed on OBS $version with exit code $($uninstall.ExitCode)"
-            }
-            if (Test-Path -LiteralPath $installedDll) {
-              throw "Uninstaller left the plugin DLL behind on OBS $version"
-            }
-            if (-not (Test-Path -LiteralPath (Join-Path $obsDir "bin/64bit/obs64.exe"))) {
-              throw "Uninstaller damaged OBS $version"
-            }
+          # Installed OBS: the plugin goes to ProgramData, which every OBS
+          # from 32 on loads and OBS updates never touch, and copies an older
+          # installer put in the OBS folder are removed.
+          $version = "33.0.3"
+          $tag = "programdata-$version"
+          $obsDir = (Resolve-Path "deps/runtimes/$version").Path
+          $oldDll = Join-Path $obsDir "obs-plugins/64bit/$name.dll"
+          $oldData = Join-Path $obsDir "data/obs-plugins/$name/locale"
+          New-Item -ItemType Directory -Force -Path (Split-Path $oldDll), $oldData | Out-Null
+          Set-Content -LiteralPath $oldDll -Value "old copy"
+          Set-Content -LiteralPath (Join-Path $oldData "en-US.ini") -Value "old"
+
+          Install-Plugin $obsDir $tag
+          $pluginRoot = Join-Path $env:ProgramData "obs-studio/plugins/$name"
+          Assert-Files $pluginRoot @(
+            "$name.dll",
+            "bin/64bit/$name.dll",
+            "data/bin/$name-ffmpeg61.dll",
+            "data/bin/$name-ffmpeg62.dll",
+            "data/manifest.json",
+            "data/locale/en-US.ini",
+            "data/update.ps1"
+          ) $tag
+          if ((Test-Path -LiteralPath $oldDll) -or (Test-Path -LiteralPath $oldData)) {
+            throw "Installer left the old copy in the OBS folder ($tag)"
+          }
+          Test-Load $obsDir (Join-Path $pluginRoot "$name.dll") $tag
+          Test-Load $obsDir (Join-Path $pluginRoot "data/bin/$name-ffmpeg62.dll") $tag
+
+          & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
+            -File (Join-Path $pluginRoot "data/update.ps1") -CheckOnly
+          if ($LASTEXITCODE -ne 0) {
+            throw "Updater smoke test failed with exit code $LASTEXITCODE"
+          }
+
+          Uninstall-Plugin $obsDir $tag
+          if (Test-Path -LiteralPath (Join-Path $pluginRoot "$name.dll")) {
+            throw "Uninstaller left the plugin in ProgramData ($tag)"
           }
 
       - name: Upload installer test logs
@@ -376,7 +440,7 @@ jobs:
         with:
           name: ${{ env.PLUGIN_NAME }}-windows-x64
           path: |
-            artifact/
+            artifact/plugin/
             installer-output/*.exe
           retention-days: 90
 
@@ -386,29 +450,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $packages = @(
-            @{
-              Abi = "61"
-              Name = "${{ env.PLUGIN_NAME }}-${{ github.ref_name }}-obs-32.0-32.1-windows-x64.zip"
-            },
-            @{
-              Abi = "62"
-              Name = "${{ env.PLUGIN_NAME }}-${{ github.ref_name }}-obs-32.2-windows-x64.zip"
-            }
-          )
-          foreach ($package in $packages) {
-            $stage = Join-Path $env:RUNNER_TEMP "portable-ffmpeg$($package.Abi)"
-            $pluginDir = Join-Path $stage "obs-plugins/64bit"
-            New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null
-            Copy-Item `
-              "artifact/variants/ffmpeg$($package.Abi)/${{ env.PLUGIN_NAME }}.dll" `
-              $pluginDir
-            Copy-Item -Recurse "artifact/data" $stage
-            Compress-Archive -Path "$stage/*" -DestinationPath $package.Name -Force
-          }
+          # One folder for every supported OBS: unzip it into
+          # C:\ProgramData\obs-studio\plugins (or a portable OBS 33's plugins).
+          $zip = "${{ env.PLUGIN_NAME }}-${{ github.ref_name }}-windows-x64.zip"
+          Compress-Archive -Path "artifact/plugin/${{ env.PLUGIN_NAME }}" `
+            -DestinationPath $zip -Force
 
           $installer = "installer-output/${{ env.PLUGIN_NAME }}-windows-x64-setup.exe"
           gh release create "${{ github.ref_name }}" `
-            $packages[0].Name $packages[1].Name $installer `
+            $installer $zip `
             --title "${{ github.ref_name }}" `
             --generate-notes

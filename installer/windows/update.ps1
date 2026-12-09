@@ -1,15 +1,41 @@
+# Checks GitHub for the latest Smooth Media Source and runs its installer.
+# -Force reinstalls even when up to date, which also moves an install into
+# the plugin folder current OBS versions expect. The properties page runs
+# this script for its Update and Fix buttons and passes -RunningVersion, the
+# version OBS has loaded, which may differ from the registry (a portable OBS
+# or a manual copy).
 param(
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$Force,
+    [string]$RunningVersion = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Windows PowerShell draws download progress so slowly that it stalls the
+# download; older systems also default to TLS versions GitHub refuses.
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol =
+    [Net.ServicePointManager]::SecurityProtocol -bor
+    [Net.SecurityProtocolType]::Tls12
 
 $Repository = "sniffingpickles/obs-smooth-media"
 $AssetName = "obs-smooth-media-windows-x64-setup.exe"
 $RegistryPath = "HKLM:\Software\Smooth Media Source"
 
 Add-Type -AssemblyName System.Windows.Forms
+
+# Started from OBS with a hidden window: an owner that stays on top keeps
+# the dialogs from opening behind OBS.
+$script:Owner = $null
+function Get-Owner {
+    if (-not $script:Owner) {
+        $script:Owner = New-Object System.Windows.Forms.Form
+        $script:Owner.TopMost = $true
+        $script:Owner.ShowInTaskbar = $false
+    }
+    return $script:Owner
+}
 
 function Show-Message {
     param(
@@ -19,6 +45,7 @@ function Show-Message {
     )
 
     [System.Windows.Forms.MessageBox]::Show(
+        (Get-Owner),
         $Message,
         "Smooth Media Source Updater",
         [System.Windows.Forms.MessageBoxButtons]::OK,
@@ -28,7 +55,9 @@ function Show-Message {
 
 try {
     $installedVersion = "0.0.0"
-    if (Test-Path -LiteralPath $RegistryPath) {
+    if ($RunningVersion -match '^[0-9]+(\.[0-9]+){1,3}$') {
+        $installedVersion = $RunningVersion
+    } elseif (Test-Path -LiteralPath $RegistryPath) {
         $value = Get-ItemProperty -LiteralPath $RegistryPath -Name Version `
             -ErrorAction SilentlyContinue
         if ($value -and $value.Version) {
@@ -51,7 +80,8 @@ try {
         -TimeoutSec 30
     $releaseVersion = ([string]$release.tag_name) -replace '^v', ''
 
-    if ([version]$releaseVersion -le [version]$installedVersion) {
+    $newer = [version]$releaseVersion -gt [version]$installedVersion
+    if (-not $newer -and -not $Force) {
         if ($CheckOnly) {
             Write-Output "Installed version $installedVersion is current."
             exit 0
@@ -76,8 +106,17 @@ try {
         exit 0
     }
 
+    $question = if ($newer) {
+        "Smooth Media Source $releaseVersion is available. Install it now?`n`n" +
+        "OBS has to be closed while it installs. Your sources keep their settings."
+    } else {
+        "Reinstall Smooth Media Source $releaseVersion now?`n`n" +
+        "This puts it in the plugin folder your OBS expects. OBS has to be " +
+        "closed while it installs. Your sources keep their settings."
+    }
     $choice = [System.Windows.Forms.MessageBox]::Show(
-        "Smooth Media Source $releaseVersion is available. Install it now?",
+        (Get-Owner),
+        $question,
         "Smooth Media Source Updater",
         [System.Windows.Forms.MessageBoxButtons]::YesNo,
         [System.Windows.Forms.MessageBoxIcon]::Question
@@ -99,7 +138,18 @@ try {
         throw "The downloaded installer failed SHA-256 verification."
     }
 
-    Start-Process -FilePath $downloadPath -Verb RunAs
+    try {
+        Start-Process -FilePath $downloadPath -Verb RunAs
+    } catch [System.ComponentModel.Win32Exception] {
+        if ($_.Exception.NativeErrorCode -eq 1223) {
+            # the Windows permission prompt was declined
+            Show-Message ("The update was not installed: Setup needs " +
+                "permission to change files for OBS. Click Update again " +
+                "and choose Yes when Windows asks.")
+            exit 0
+        }
+        throw
+    }
 } catch {
     if ($CheckOnly) {
         Write-Error $_.Exception.Message

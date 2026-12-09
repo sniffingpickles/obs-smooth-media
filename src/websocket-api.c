@@ -163,19 +163,63 @@ static void on_get_status(obs_data_t *request_data, obs_data_t *response_data, v
 	default: state_str = "unknown"; break;
 	}
 
+	const struct sm_stats *st = &status.st;
 	obs_data_set_bool(response_data, "success", true);
 	obs_data_set_string(response_data, "state", state_str);
 	obs_data_set_bool(response_data, "active", status.active);
+	obs_data_set_bool(response_data, "connected", st->connected);
 	obs_data_set_bool(response_data, "reconnecting",
-			  status.reconnecting);
+			  status.active && !st->connected);
 	obs_data_set_string(response_data, "url",
 			    status.url ? status.url : "");
-	obs_data_set_int(response_data, "audioFramesOut",
-			 (long long)status.audio_frames_out);
+	obs_data_set_string(response_data, "playback",
+			    st->play == SM_PLAYING   ? "playing"
+			    : st->play == SM_STALLED ? "stalled"
+						     : "idle");
+	obs_data_set_int(response_data, "latencyMs", st->latency_ns / 1000000);
+	obs_data_set_int(response_data, "targetMs", st->target_ns / 1000000);
+	obs_data_set_int(response_data, "jitterMs", st->jitter_ns / 1000000);
+	obs_data_set_int(response_data, "audioBufferMs",
+			 st->abuf_ns < 0 ? -1 : st->abuf_ns / 1000000);
+	obs_data_set_int(response_data, "videoBufferMs",
+			 st->vbuf_ns < 0 ? -1 : st->vbuf_ns / 1000000);
+	obs_data_set_double(response_data, "speed", st->speed);
+	obs_data_set_int(response_data, "stalls", (long long)st->stalls);
+	obs_data_set_int(response_data, "stallMsTotal",
+			 st->stall_ns_total / 1000000);
+	obs_data_set_int(response_data, "jumps", (long long)st->jumps);
+	obs_data_set_int(response_data, "jumpMsTotal",
+			 st->jump_ns_total / 1000000);
+	obs_data_set_int(response_data, "holesSkipped",
+			 (long long)st->holes_skipped);
+	obs_data_set_int(response_data, "audioConcealedMs",
+			 (long long)st->audio_concealed_ms);
+	obs_data_set_int(response_data, "connects", (long long)st->connects);
+	obs_data_set_int(response_data, "disconnects",
+			 (long long)st->disconnects);
+	obs_data_set_int(response_data, "epochs", (long long)st->epochs);
+	obs_data_set_int(response_data, "streamSwitches",
+			 (long long)st->stream_switches);
+	obs_data_set_double(response_data, "inKbps", st->kbps_in);
+	obs_data_set_double(response_data, "inFps", st->fps_in);
+	obs_data_set_string(response_data, "videoCodec", st->vcodec);
+	obs_data_set_string(response_data, "audioCodec", st->acodec);
+	obs_data_set_int(response_data, "width", st->width);
+	obs_data_set_int(response_data, "height", st->height);
+	obs_data_set_bool(response_data, "hwDecode", st->hw_active);
+	obs_data_set_int(response_data, "videoDecoded",
+			 (long long)st->v_decoded);
 	obs_data_set_int(response_data, "videoFramesOut",
-			 (long long)status.video_frames_out);
-	obs_data_set_int(response_data, "avOffsetMs",
-			 (long long)status.av_offset_ms);
+			 (long long)st->v_presented);
+	obs_data_set_int(response_data, "videoLateDropped",
+			 (long long)st->v_late_dropped);
+	obs_data_set_int(response_data, "videoCorruptHeld",
+			 (long long)st->v_corrupt_held);
+	obs_data_set_int(response_data, "videoDecodeErrors",
+			 (long long)st->v_decode_errors);
+	obs_data_set_double(response_data, "videoDecodeMs", st->v_decode_ms);
+	obs_data_set_int(response_data, "videoPipelineFrames",
+			 st->v_pipeline_frames);
 
 	smooth_media_status_free(&status);
 	obs_source_release(source);

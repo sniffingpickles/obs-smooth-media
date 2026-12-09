@@ -1,12 +1,16 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(obs-smooth-media VERSION 1.4.23)
+project(obs-smooth-media VERSION 2.1.0)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(BUILD_PLUGIN "Build the OBS plugin module" ON)
+# Windows: OBS loads a small FFmpeg-free loader (obs-smooth-media.dll), which
+# picks the plugin build matching the FFmpeg of the running OBS
+# (obs-smooth-media-ffmpegNN.dll, shipped in the data folder's bin/).
+option(SMOOTH_MEDIA_LOADER "Build the Windows loader and name the plugin after its FFmpeg version" ${WIN32})
 option(BUILD_TESTING "Build the standalone reliability tests" OFF)
 option(ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(ENABLE_THREAD_SANITIZER "Enable ThreadSanitizer" OFF)
@@ -119,21 +123,31 @@ endif()
 set(PLUGIN_SOURCES
     src/plugin-main.c
     src/smooth-media-source.c
-    src/stream-decoder.c
-    src/audio-buffer.c
-    src/audio-speed.c
-    src/clock-tracker.c
-    src/output-timeline.c
+    src/sm-input.c
+    src/sm-video.c
+    src/sm-output.c
+    src/sm-props.c
+    src/sm-update.c
+    src/audio-ring.c
+    src/jitter-stats.c
+    src/media-clock.c
+    src/tempo.c
+    src/timeline.c
+    src/unit-track.c
     src/websocket-api.c
 )
 
 set(PLUGIN_HEADERS
     src/smooth-media-source.h
-    src/stream-decoder.h
-    src/audio-buffer.h
-    src/audio-speed.h
-    src/clock-tracker.h
-    src/output-timeline.h
+    src/sm-internal.h
+    src/sm-props.h
+    src/sm-update.h
+    src/audio-ring.h
+    src/jitter-stats.h
+    src/media-clock.h
+    src/tempo.h
+    src/timeline.h
+    src/unit-track.h
     src/websocket-api.h
     src/obs-websocket-api.h
 )
@@ -147,6 +161,40 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${OBS_GENERATED_INCLUDE_DIR}
     ${AVFORMAT_INCLUDE_DIRS}
 )
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    SMOOTH_MEDIA_VERSION="${PROJECT_VERSION}")
+
+if(WIN32 AND SMOOTH_MEDIA_LOADER)
+    # The FFmpeg ABI the plugin is built against names the build.
+    set(SMOOTH_MEDIA_FFMPEG_ABI "")
+    foreach(_dir ${AVFORMAT_INCLUDE_DIRS})
+        if(EXISTS "${_dir}/libavformat/version_major.h")
+            file(STRINGS "${_dir}/libavformat/version_major.h" _lavf
+                REGEX "^#define[ \t]+LIBAVFORMAT_VERSION_MAJOR[ \t]+[0-9]+")
+            string(REGEX REPLACE ".*LIBAVFORMAT_VERSION_MAJOR[ \t]+([0-9]+).*" "\\1"
+                SMOOTH_MEDIA_FFMPEG_ABI "${_lavf}")
+            break()
+        endif()
+    endforeach()
+    if(NOT SMOOTH_MEDIA_FFMPEG_ABI)
+        message(FATAL_ERROR "Could not read LIBAVFORMAT_VERSION_MAJOR from the FFmpeg headers")
+    endif()
+    message(STATUS "Smooth Media: plugin build for FFmpeg ${SMOOTH_MEDIA_FFMPEG_ABI}")
+    set_target_properties(${PROJECT_NAME} PROPERTIES
+        OUTPUT_NAME "${PROJECT_NAME}-ffmpeg${SMOOTH_MEDIA_FFMPEG_ABI}")
+
+    add_library(${PROJECT_NAME}-loader MODULE src/loader/smooth-media-loader.c)
+    set_target_properties(${PROJECT_NAME}-loader PROPERTIES
+        OUTPUT_NAME "${PROJECT_NAME}" PREFIX "")
+    target_include_directories(${PROJECT_NAME}-loader PRIVATE
+        ${OBS_INCLUDE_DIR}
+        ${OBS_GENERATED_INCLUDE_DIR}
+        ${W32_PTHREADS_INCLUDE_DIR})
+    target_link_libraries(${PROJECT_NAME}-loader PRIVATE ${OBS_LIB} shell32)
+    if(MSVC)
+        target_compile_options(${PROJECT_NAME}-loader PRIVATE /std:c11 /W4)
+    endif()
+endif()
 
 # On Windows, OBS uses w32-pthreads for pthread support
 if(WIN32 AND W32_PTHREADS_INCLUDE_DIR)
@@ -184,12 +232,22 @@ if(WIN32)
     if(W32_PTHREADS_LIB)
         target_link_libraries(${PROJECT_NAME} PRIVATE ${W32_PTHREADS_LIB})
     endif()
-    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32 winhttp shell32)
     set_target_properties(${PROJECT_NAME} PROPERTIES PREFIX "")
 endif()
 
 # Install to OBS plugin directory
-if(WIN32)
+if(WIN32 AND SMOOTH_MEDIA_LOADER)
+    # The layout the installer uses: OBS 33 and newer load the loader from
+    # the plugin folder itself, OBS 30 to 32 from its bin\64bit.
+    file(TO_CMAKE_PATH "$ENV{ProgramData}" _programdata)
+    set(OBS_PLUGIN_ROOT "${_programdata}/obs-studio/plugins/${PROJECT_NAME}" CACHE PATH "Plugin folder")
+    install(TARGETS ${PROJECT_NAME}-loader LIBRARY DESTINATION "${OBS_PLUGIN_ROOT}")
+    install(TARGETS ${PROJECT_NAME}-loader LIBRARY DESTINATION "${OBS_PLUGIN_ROOT}/bin/64bit")
+    install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION "${OBS_PLUGIN_ROOT}/data/bin")
+    install(DIRECTORY data/ DESTINATION "${OBS_PLUGIN_ROOT}/data")
+    install(FILES installer/windows/update.ps1 DESTINATION "${OBS_PLUGIN_ROOT}/data")
+elseif(WIN32)
     set(OBS_PLUGIN_DIR "${OBS_DIR}/obs-plugins/64bit" CACHE PATH "OBS plugin install directory")
     set(OBS_DATA_DIR "${OBS_DIR}/data/obs-plugins/${PROJECT_NAME}" CACHE PATH "OBS plugin data directory")
 else()
@@ -197,10 +255,13 @@ else()
     set(OBS_DATA_DIR "$ENV{HOME}/.config/obs-studio/plugins/${PROJECT_NAME}/data" CACHE PATH "OBS plugin data directory")
 endif()
 
-install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION "${OBS_PLUGIN_DIR}")
-install(DIRECTORY data/ DESTINATION "${OBS_DATA_DIR}" OPTIONAL)
+if(NOT (WIN32 AND SMOOTH_MEDIA_LOADER))
+    install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION "${OBS_PLUGIN_DIR}")
+    install(DIRECTORY data/ DESTINATION "${OBS_DATA_DIR}" OPTIONAL)
+endif()
 endif()
 
-if(BUILD_TESTING)
+# the tests are kept out of the public repository
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)
 endif()

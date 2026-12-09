@@ -21,9 +21,15 @@ CMakeSettings.json
 compile_commands.json
 .DS_Store
 
-# python sim caches
-sims/__pycache__/
+# tests, simulations and the lab harness stay private
+tests/
+sims/
+.github/workflows/reliability-tests.yml
 *.pyc
+
+# CI and installer output
+artifact/
+installer-output/
 
 # OBS log files
 [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]-[0-9][0-9]-[0-9][0-9].txt

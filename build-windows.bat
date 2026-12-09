@@ -51,7 +51,15 @@ if errorlevel 1 exit /b 1
 cmake --build "%PROJECT_DIR%\build_win" --config Release
 if errorlevel 1 exit /b 1
 
-echo Built: %PROJECT_DIR%\build_win\Release\obs-smooth-media.dll
+powershell -NoProfile -ExecutionPolicy Bypass ^
+    -File "%PROJECT_DIR%\scripts\stage-windows-plugin.ps1" ^
+    -Loader "%PROJECT_DIR%\build_win\Release\obs-smooth-media.dll" ^
+    -Builds "%PROJECT_DIR%\build_win\Release\obs-smooth-media-ffmpeg*.dll" ^
+    -Destination "%PROJECT_DIR%\build_win\plugin\obs-smooth-media"
+if errorlevel 1 exit /b 1
+
+echo Built: %PROJECT_DIR%\build_win\plugin\obs-smooth-media
+echo Copy that folder into C:\ProgramData\obs-studio\plugins\ to install it.
 exit /b 0
 
 :setup_msvc

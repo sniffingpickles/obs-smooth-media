@@ -1,0 +1,12 @@
+{
+  "display_name": "Smooth Media Source",
+  "name": "obs-smooth-media",
+  "version": "2.1.0",
+  "description": "Live SRT, RTMP and RIST input for IRL streams that stays smooth and in sync.",
+  "long_description": "Adaptive buffering, lip-sync locked playout, and fast recovery from lag spikes, dropouts and reconnects.",
+  "urls": {
+    "repository": "https://github.com/sniffingpickles/obs-smooth-media",
+    "website": "https://IRLhosting.com",
+    "support": "https://github.com/sniffingpickles/obs-smooth-media/issues"
+  }
+}
